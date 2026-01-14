@@ -1,0 +1,133 @@
+import RPi.GPIO as GPIO
+import time
+import threading
+import spidev
+from gpiozero import MotionSensor
+
+# GPIO Setup
+GPIO.setmode(GPIO.BCM)
+
+# Stepper Motor Setup
+stepper_pins = [16, 20, 21, 12]
+GPIO.setup(stepper_pins, GPIO.OUT)
+
+stepper_sequence = [
+    [GPIO.HIGH, GPIO.LOW, GPIO.LOW, GPIO.LOW],
+    [GPIO.LOW, GPIO.HIGH, GPIO.LOW, GPIO.LOW],
+    [GPIO.LOW, GPIO.LOW, GPIO.HIGH, GPIO.LOW],
+    [GPIO.LOW, GPIO.LOW, GPIO.LOW, GPIO.HIGH]
+]
+
+# Ultrasonic Sensor Setup
+TRIGGER_PIN = 18
+ECHO_PIN = 17
+GPIO.setup(TRIGGER_PIN, GPIO.OUT)
+GPIO.setup(ECHO_PIN, GPIO.IN)
+SPEED_OF_SOUND = 330 / 1000000.0  # Speed in m/us
+
+# Motion Sensor Setup
+pir = MotionSensor(25)
+system_active = False  # Controls whether the system runs
+lock = threading.Lock()  # Prevents simultaneous access issues
+
+# MAX7219 Display Setup
+GPIO_CS = 8  # Changed to avoid conflicts
+GPIO.setup(GPIO_CS, GPIO.OUT)
+GPIO.output(GPIO_CS, 1)
+
+spi = spidev.SpiDev()
+spi.open(0, 1)
+spi.max_speed_hz = 1000000  # Increased SPI speed
+
+# MAX7219 Register Addresses
+SHUTDOWN = 0x0C
+DISPLAY_TEST = 0x0F
+SCAN_LIMIT = 0x0B
+INTENSITY = 0x0A
+DECODE_MODE = 0x09
+
+segment_map = {
+    '0': 0b01111110, '1': 0b00110000, '2': 0b01101101, '3': 0b01111001,
+    '4': 0b00110011, '5': 0b01011011, '6': 0b01011111, '7': 0b01110000,
+    '8': 0b01111111, '9': 0b01111011, 'L': 0b00001110, ' ': 0b00000000
+}
+
+def send_command(register, data):
+    GPIO.output(GPIO_CS, 0)
+    spi.xfer2([register, data])
+    GPIO.output(GPIO_CS, 1)
+
+def init_display():
+    send_command(SHUTDOWN, 0x01)
+    send_command(DISPLAY_TEST, 0x00)
+    send_command(SCAN_LIMIT, 0x07)
+    send_command(INTENSITY, 0x0F)
+    send_command(DECODE_MODE, 0x00)
+
+def display_text(text):
+    text = text.rjust(8)
+    for i in range(4):
+        send_command(i + 1, segment_map.get(text[i], 0))
+    for i in range(4, 8):
+        send_command(i - 3, segment_map.get(text[i], 0))
+
+def measure_distance():
+    GPIO.output(TRIGGER_PIN, GPIO.HIGH)
+    time.sleep(0.00001)
+    GPIO.output(TRIGGER_PIN, GPIO.LOW)
+    
+    pulse_start = time.time()
+    while GPIO.input(ECHO_PIN) == 0:
+        pulse_start = time.time()
+    while GPIO.input(ECHO_PIN) == 1:
+        pulse_end = time.time()
+    
+    pulse_duration = pulse_end - pulse_start
+    distance = pulse_duration * 17150
+    return round(distance, 2)
+
+def stepper_move(speed, steps=64):  # Reduced steps for faster response
+    for _ in range(steps):
+        for step in stepper_sequence:
+            for pin, val in zip(stepper_pins, step):
+                GPIO.output(pin, val)
+            time.sleep(speed)
+
+def motor_control():
+    global system_active
+    while True:
+        if system_active:
+            distance = measure_distance()
+            if distance < 10:
+                display_text("1L")
+                speed = 0.002  # Increased speed
+            elif 10 <= distance < 30:
+                display_text("2L")
+                speed = 0.003  # Adjusted speed
+            else:
+                display_text("3L")
+                speed = 0.004  # Adjusted speed
+            stepper_move(speed, 128)  # Faster response
+        else:
+            time.sleep(0.1)
+
+def motion_sensor_monitor():
+    global system_active
+    while True:
+        pir.wait_for_motion()
+        with lock:
+            system_active = not system_active  # Proper toggle
+        time.sleep(0.5)  # Debounce
+
+init_display()
+threading.Thread(target=motor_control, daemon=True).start()
+threading.Thread(target=motion_sensor_monitor, daemon=True).start()
+
+try:
+    while True:
+        time.sleep(1)
+except KeyboardInterrupt:
+    for i in range(1, 9):
+        send_command(i, 0x00)
+    spi.close()
+    GPIO.cleanup()
